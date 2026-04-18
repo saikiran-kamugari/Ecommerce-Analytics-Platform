@@ -1,0 +1,17 @@
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+dist/
+build/
+cdk.out/
+.cdk.staging/
+.env
+.env.local
+.env.production
+.vscode/
+.idea/
+.DS_Store
+data-generator/output/*.csv
+*.log
+coverage/

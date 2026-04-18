@@ -1,0 +1,145 @@
+name: Deploy E-Commerce Analytics Platform
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION: us-east-1
+  NODE_VERSION: '18'
+  PYTHON_VERSION: '3.11'
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  # ─── Test Infrastructure ───
+  test-infra:
+    name: Test Infrastructure
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: infrastructure/package-lock.json
+
+      - name: Install dependencies
+        working-directory: infrastructure
+        run: npm ci
+
+      - name: Build
+        working-directory: infrastructure
+        run: npm run build
+
+      - name: Run tests
+        working-directory: infrastructure
+        run: npm test
+
+      - name: CDK Synth
+        working-directory: infrastructure
+        run: npx cdk synth --quiet
+
+  # ─── Test Frontend ───
+  test-frontend:
+    name: Test Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Lint
+        working-directory: frontend
+        run: npm run lint || true
+
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+        env:
+          VITE_API_ENDPOINT: https://placeholder.execute-api.us-east-1.amazonaws.com/prod
+          VITE_COGNITO_USER_POOL_ID: us-east-1_placeholder
+          VITE_COGNITO_CLIENT_ID: placeholder
+          VITE_REGION: us-east-1
+
+  # ─── Deploy ───
+  deploy:
+    name: Deploy to AWS
+    needs: [test-infra, test-frontend]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy infrastructure
+        working-directory: infrastructure
+        run: |
+          npm ci
+          npx cdk deploy --all --require-approval never -c environment=prod
+
+      - name: Build & deploy frontend
+        run: |
+          chmod +x scripts/deploy.sh
+          # The deploy script handles building and deploying frontend
+          cd frontend
+          npm ci
+          
+          # Get outputs from CDK
+          API_ENDPOINT=$(aws cloudformation describe-stacks \
+            --stack-name "ecommerce-analytics-api-prod" \
+            --query 'Stacks[0].Outputs[?OutputKey==`ApiEndpoint`].OutputValue' \
+            --output text)
+          USER_POOL_ID=$(aws cloudformation describe-stacks \
+            --stack-name "ecommerce-analytics-auth-prod" \
+            --query 'Stacks[0].Outputs[?OutputKey==`UserPoolId`].OutputValue' \
+            --output text)
+          CLIENT_ID=$(aws cloudformation describe-stacks \
+            --stack-name "ecommerce-analytics-auth-prod" \
+            --query 'Stacks[0].Outputs[?OutputKey==`UserPoolClientId`].OutputValue' \
+            --output text)
+          WEBSITE_BUCKET=$(aws cloudformation describe-stacks \
+            --stack-name "ecommerce-analytics-frontend-prod" \
+            --query 'Stacks[0].Outputs[?OutputKey==`WebsiteBucketName`].OutputValue' \
+            --output text)
+          DISTRIBUTION_ID=$(aws cloudformation describe-stacks \
+            --stack-name "ecommerce-analytics-frontend-prod" \
+            --query 'Stacks[0].Outputs[?OutputKey==`DistributionId`].OutputValue' \
+            --output text)
+          
+          # Create production env
+          echo "VITE_API_ENDPOINT=$API_ENDPOINT" > .env.production
+          echo "VITE_COGNITO_USER_POOL_ID=$USER_POOL_ID" >> .env.production
+          echo "VITE_COGNITO_CLIENT_ID=$CLIENT_ID" >> .env.production
+          echo "VITE_REGION=${{ env.AWS_REGION }}" >> .env.production
+          
+          npm run build
+          aws s3 sync dist/ "s3://$WEBSITE_BUCKET/" --delete
+          aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*"
